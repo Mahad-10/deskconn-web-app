@@ -10,7 +10,15 @@ const authStore = useAuthStore()
 const router = useRouter()
 
 function openDesktop(realm: string) {
-  const url = router.resolve(`/desktops/${realm}`).href
+  openDesktopWindow(`/desktops/${realm}`)
+}
+
+function openFileExplorer(realm: string) {
+  openDesktopWindow(`/desktops/${realm}/files`)
+}
+
+function openDesktopWindow(path: string) {
+  const url = router.resolve(path).href
 
   const width = 1000
   const height = 700
@@ -192,12 +200,20 @@ const handleCreateOrg = async () => {
 
                 <div class="mt-auto d-flex justify-content-between align-items-center">
                   <span class="badge bg-light text-secondary rounded-pill"> Desktop </span>
-                  <button
-                    class="btn btn-sm btn-outline-primary"
-                    @click="openDesktop(desktop.realm)"
-                    title="Open Terminal">
-                    <i class="bi bi-terminal"></i>
-                  </button>
+                  <div class="desktop-actions">
+                    <button
+                      class="btn btn-sm btn-outline-secondary"
+                      @click="openFileExplorer(desktop.realm)"
+                      title="Open File Explorer">
+                      <i class="bi bi-folder2-open"></i>
+                    </button>
+                    <button
+                      class="btn btn-sm btn-outline-primary"
+                      @click="openDesktop(desktop.realm)"
+                      title="Open Terminal">
+                      <i class="bi bi-terminal"></i>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -368,5 +384,10 @@ const handleCreateOrg = async () => {
 .btn-primary.no-underline-hover:hover {
   color: white !important;
   text-decoration: none !important;
+}
+
+.desktop-actions {
+  display: flex;
+  gap: 0.5rem;
 }
 </style>
