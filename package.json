@@ -30,7 +30,7 @@
     "vue-router": "^4.6.3",
     "vue3-otp-input": "^0.5.40",
     "xconn": "https://github.com/xconnio/xconn-js.git#1ac1bf928da9a910e6c8f5632e3980ce55d5a037",
-    "xconn-webrtc-js": "https://github.com/xconnio/xconn-webrtc-js.git#fed9dc04afe2bd4320b42b3d58ecd8e695be3539"
+    "xconn-webrtc-js": "file:../xconn-webrtc-js"
   },
   "devDependencies": {
     "@tsconfig/node24": "^24.0.3",

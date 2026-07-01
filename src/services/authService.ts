@@ -3,6 +3,7 @@ import { CBORSerializer, connectCryptosign, CryptoSignAuthenticator } from 'xcon
 
 import { wampService, type WampSession } from './wamp'
 import { REGISTRATION_AUTHID, WAMP_URL } from '../config'
+import { storeRTCConnection } from '@/utils/rtcConnections'
 
 interface TurnCredentials {
   credential: string
@@ -253,6 +254,8 @@ export const authService = {
       })
     }
 
+    let capturedPC: RTCPeerConnection | undefined
+
     const config = new ClientConfig(
       realm,
       procedureWebRTCOffer,
@@ -262,8 +265,21 @@ export const authService = {
       new CryptoSignAuthenticator(authID, privateKey, {}),
       session,
       iceServers,
+      // Pre-negotiate recvonly transceivers so the server can push media
+      // tracks later via AddTrack without SDP renegotiation.
+      async (pc: RTCPeerConnection) => {
+        capturedPC = pc
+        pc.addTransceiver('video', { direction: 'recvonly' })
+        pc.addTransceiver('audio', { direction: 'recvonly' })
+      },
     )
 
-    return await wampService.shellWithWebRTC(config)
+    const wampSession = await wampService.shellWithWebRTC(config)
+
+    if (capturedPC) {
+      storeRTCConnection(wampSession, capturedPC)
+    }
+
+    return wampSession
   },
 }

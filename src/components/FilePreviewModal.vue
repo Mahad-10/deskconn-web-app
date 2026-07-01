@@ -1,11 +1,11 @@
 <script setup lang="ts">
 /**
  * Standalone file preview + download modal.
- * Accepts an established session and a file entry; downloads and previews the
- * file using the exact same protocol as EmbeddedDesktopFiles (per-file key
- * exchange, H/D framing, MediaSource streaming for audio/video).
+ * Audio/video files are streamed via the media Service Worker (sw-media.js)
+ * which translates the browser's HTTP Range requests into WAMP file.stream
+ * calls, enabling native seeking without a full download.
  */
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref, watchEffect, onMounted, onUnmounted } from 'vue'
 import { type Session } from 'xconn'
 import { createX25519KeyPair, deriveSessionKeys, decryptPayload } from '@/utils/encryption'
 import {
@@ -13,9 +13,9 @@ import {
   formatSize,
   getFilePreviewType,
   getMimeType,
-  getMSEMimeType,
   isFirefoxBrowser,
 } from '@/utils/fileTypes'
+import { type MediaSrc, createMediaSrc } from '@/utils/mediaStream'
 
 const procedureFileDownload = 'io.xconn.deskconn.deskconnd.file.download'
 
@@ -28,6 +28,7 @@ const emit = defineEmits<{ close: [] }>()
 
 const previewType          = ref<FilePreviewType>('none')
 const previewBlobUrl       = ref('')
+const previewMediaStream   = ref<MediaStream | null>(null)
 const previewTextContent   = ref('')
 const previewLoading       = ref(false)
 const previewError         = ref('')
@@ -35,16 +36,77 @@ const previewTheater       = ref(false)
 const previewFullscreen    = ref(false)
 const previewExpectedBytes = ref(0)
 const previewReceivedBytes = ref(0)
+const previewDuration      = ref(0)
+
 const previewBodyEl        = ref<HTMLElement | null>(null)
 const previewDialogEl      = ref<HTMLElement | null>(null)
-const mediaRetryUsed       = ref(false)
+const videoEl              = ref<HTMLVideoElement | null>(null)
+const audioEl              = ref<HTMLAudioElement | null>(null)
+
+function syncMediaElementPlayback(stream: MediaStream | null) {
+  const isVideo = previewType.value === 'video'
+  const isAudio = previewType.value === 'audio'
+
+  if (videoEl.value) {
+    videoEl.value.srcObject = isVideo ? stream : null
+    console.log(
+      '[FilePreviewModal] video srcObject=',
+      isVideo ? 'stream' : 'null',
+      'readyState=',
+      videoEl.value.readyState,
+      'paused=',
+      videoEl.value.paused,
+      'ended=',
+      videoEl.value.ended,
+    )
+    if (isVideo && stream) {
+      videoEl.value.play().catch((err) => console.warn('[FilePreviewModal] video.play() failed:', err))
+    } else {
+      videoEl.value.pause()
+    }
+  }
+
+  if (audioEl.value) {
+    audioEl.value.srcObject = isAudio ? stream : null
+    console.log(
+      '[FilePreviewModal] audio srcObject=',
+      isAudio ? 'stream' : 'null',
+      'readyState=',
+      audioEl.value.readyState,
+      'paused=',
+      audioEl.value.paused,
+      'ended=',
+      audioEl.value.ended,
+    )
+    if (isAudio && stream) {
+      audioEl.value.play().catch((err) => console.warn('[FilePreviewModal] audio.play() failed:', err))
+    } else {
+      audioEl.value.pause()
+    }
+  }
+}
+
+// Wire the active MediaStream into the matching media element via srcObject
+// (can't use :src binding).
+watchEffect(() => {
+  syncMediaElementPlayback(previewMediaStream.value)
+})
 
 type DownloadProgressState = { name: string; received: number; total: number; speed: number; cancel: () => void }
 const downloadProgress = ref<DownloadProgressState | null>(null)
 
 let downloadServiceWorker: ServiceWorker | null = null
 let downloadServiceWorkerReadyPromise: Promise<ServiceWorker | null> | null = null
+let currentMediaSrc: MediaSrc | null = null
 let mounted = true
+
+function closeCurrentMediaSrc() {
+  currentMediaSrc?.close()
+  currentMediaSrc = null
+  previewMediaStream.value = null
+  previewDuration.value = 0
+  syncMediaElementPlayback(null)
+}
 
 function scrollPreviewBody(e: WheelEvent) {
   const body = previewBodyEl.value
@@ -152,74 +214,9 @@ async function fetchFileData(remotePath: string): Promise<Uint8Array> {
   return combined
 }
 
-async function openWithMediaSource(mseMime: string): Promise<boolean> {
-  const mediaSource = new MediaSource()
-  const blobUrl = URL.createObjectURL(mediaSource)
-
-  previewType.value = getFilePreviewType(props.entry.name) as FilePreviewType
-  previewBlobUrl.value = blobUrl
-  previewLoading.value = false
-  previewExpectedBytes.value = props.entry.size
-  previewReceivedBytes.value = 0
-  previewError.value = ''
-
-  const queue: Uint8Array[] = []
-  let isAppending = false
-  let streamDone = false
-  let sourceBuffer: SourceBuffer | null = null
-  const sourceAbort = new AbortController()
-
-  function drainQueue() {
-    if (!sourceBuffer || isAppending || mediaSource.readyState !== 'open') return
-    if (queue.length === 0) {
-      if (streamDone) { try { mediaSource.endOfStream() } catch { /* already ended */ } }
-      return
-    }
-    isAppending = true
-    try { sourceBuffer.appendBuffer(queue.shift()!.slice()) } catch { isAppending = false }
-  }
-
-  await new Promise<void>(resolve => {
-    mediaSource.addEventListener('sourceopen', () => {
-      try {
-        sourceBuffer = mediaSource.addSourceBuffer(mseMime)
-        sourceBuffer.addEventListener('updateend', () => { isAppending = false; drainQueue() })
-        sourceBuffer.addEventListener('error', () => { isAppending = false; sourceAbort.abort() })
-      } catch { /* unsupported at runtime */ }
-      resolve()
-    }, { once: true })
-  })
-
-  if (!sourceBuffer) {
-    URL.revokeObjectURL(blobUrl)
-    try { mediaSource.endOfStream() } catch { /* ignore */ }
-    previewBlobUrl.value = ''
-    return false
-  }
-
-  try {
-    await streamFileData(props.entry.path, (chunk, expectedTotal) => {
-      if (!mounted) return
-      if (expectedTotal > 0) previewExpectedBytes.value = expectedTotal
-      previewReceivedBytes.value += chunk.length
-      queue.push(chunk)
-      drainQueue()
-    }, sourceAbort.signal)
-    streamDone = true
-    drainQueue()
-  } catch (err) {
-    if (sourceAbort.signal.aborted) return false
-    if (mounted) previewError.value = err instanceof Error ? err.message : 'Failed to stream file'
-  }
-  return true
-}
-
-async function openFile(isRetry = false) {
-  if (!isRetry) mediaRetryUsed.value = false
+async function openFile() {
   const pt = getFilePreviewType(props.entry.name)
   const MAX_IMG_PDF = 100 * 1024 * 1024
-  const MAX_AUDIO_FALLBACK = 50 * 1024 * 1024
-  const MAX_VIDEO_FALLBACK = 200 * 1024 * 1024
 
   if (pt === 'none' || (pt === 'text' && props.entry.size > 5 * 1024 * 1024)) {
     await downloadFileToClient(); return
@@ -227,23 +224,35 @@ async function openFile(isRetry = false) {
   if ((pt === 'image' || pt === 'pdf') && props.entry.size > MAX_IMG_PDF) {
     await downloadFileToClient(); return
   }
-  if (pt === 'audio' || pt === 'video') {
-    const mseMime = !isRetry ? getMSEMimeType(props.entry.name) : null
-    if (mseMime) {
-      if (previewBlobUrl.value) { URL.revokeObjectURL(previewBlobUrl.value); previewBlobUrl.value = '' }
-      const ok = await openWithMediaSource(mseMime)
-      if (ok) return
-    }
-    const limit = pt === 'audio' ? MAX_AUDIO_FALLBACK : MAX_VIDEO_FALLBACK
-    if (props.entry.size > limit) { await downloadFileToClient(); return }
-  }
 
+  closeCurrentMediaSrc()
   if (previewBlobUrl.value) { URL.revokeObjectURL(previewBlobUrl.value); previewBlobUrl.value = '' }
   previewType.value = pt
+  previewError.value = ''
+
+  if (pt === 'audio' || pt === 'video') {
+    previewLoading.value = true
+    try {
+      const media = await createMediaSrc(props.session, props.entry.path)
+      if (!mounted) { media.close(); return }
+      currentMediaSrc = media
+      previewMediaStream.value = media.stream
+      previewDuration.value = media.duration
+    } catch (err) {
+      if (mounted) {
+        previewMediaStream.value = null
+        syncMediaElementPlayback(null)
+        previewError.value = err instanceof Error ? err.message : 'Failed to stream file'
+      }
+    } finally {
+      if (mounted) previewLoading.value = false
+    }
+    return
+  }
+
   previewLoading.value = true
   previewExpectedBytes.value = props.entry.size
   previewReceivedBytes.value = 0
-  previewError.value = ''
 
   try {
     const data = await fetchFileData(props.entry.path)
@@ -261,11 +270,35 @@ async function openFile(isRetry = false) {
   }
 }
 
+function formatDuration(secs: number): string {
+  const h = Math.floor(secs / 3600)
+  const m = Math.floor((secs % 3600) / 60)
+  const s = Math.floor(secs % 60)
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  return `${m}:${String(s).padStart(2, '0')}`
+}
+
 function handleMediaError(event: Event) {
   const media = event.target as HTMLMediaElement
   if (!media.error) return
-  if (!mediaRetryUsed.value) { mediaRetryUsed.value = true; openFile(true) }
-  else previewError.value = 'This file could not be played. Use the Download button above.'
+  previewError.value = 'This file could not be played. Use the Download button above.'
+}
+
+function logMediaEvent(label: string, event: Event) {
+  const media = event.target as HTMLMediaElement
+  console.log(
+    `[FilePreviewModal] ${label}`,
+    'readyState=',
+    media.readyState,
+    'networkState=',
+    media.networkState,
+    'paused=',
+    media.paused,
+    'ended=',
+    media.ended,
+    'currentTime=',
+    media.currentTime,
+  )
 }
 
 function downloadFromPreview() {
@@ -480,7 +513,11 @@ onUnmounted(() => {
   document.removeEventListener('keydown', handleKeydown)
   document.removeEventListener('fullscreenchange', handleFullscreenChange)
   if (document.fullscreenElement === previewDialogEl.value) void document.exitFullscreen().catch(() => {})
-  if (previewBlobUrl.value) URL.revokeObjectURL(previewBlobUrl.value)
+  closeCurrentMediaSrc()
+  if (previewBlobUrl.value) {
+    URL.revokeObjectURL(previewBlobUrl.value)
+    previewBlobUrl.value = ''
+  }
 })
 </script>
 
@@ -527,25 +564,59 @@ onUnmounted(() => {
           <p class="mb-0">{{ previewError }}</p>
         </div>
 
-        <div v-else-if="previewType === 'image' && previewBlobUrl" class="preview-image-wrap">
+        <div class="preview-image-wrap" v-show="previewType === 'image' && !!previewBlobUrl">
           <img :src="previewBlobUrl" :alt="entry.name" class="preview-image" />
         </div>
 
-        <div v-else-if="previewType === 'audio' && previewBlobUrl" class="preview-audio-wrap">
+        <div class="preview-audio-wrap" v-show="previewType === 'audio'">
           <div class="audio-icon"><i class="bi bi-music-note-beamed"></i></div>
           <p class="audio-name">{{ entry.name }}</p>
-          <audio :src="previewBlobUrl" controls class="preview-audio" @error="handleMediaError" />
+          <audio
+            ref="audioEl"
+            controls
+            autoplay
+            class="preview-audio"
+            @error="handleMediaError"
+            @loadedmetadata="logMediaEvent('audio loadedmetadata', $event)"
+            @canplay="logMediaEvent('audio canplay', $event)"
+            @playing="logMediaEvent('audio playing', $event)"
+            @pause="logMediaEvent('audio pause', $event)"
+            @waiting="logMediaEvent('audio waiting', $event)"
+            @stalled="logMediaEvent('audio stalled', $event)"
+            @ended="logMediaEvent('audio ended', $event)"
+            @timeupdate="logMediaEvent('audio timeupdate', $event)"
+            @resize="logMediaEvent('audio resize', $event)"
+          />
         </div>
 
-        <div v-else-if="previewType === 'video' && previewBlobUrl" class="preview-video-wrap">
-          <video :src="previewBlobUrl" controls class="preview-video" @error="handleMediaError" />
+        <div class="preview-video-wrap" v-show="previewType === 'video'">
+          <video
+            ref="videoEl"
+            controls
+            autoplay
+            playsinline
+            class="preview-video"
+            @error="handleMediaError"
+            @loadedmetadata="logMediaEvent('video loadedmetadata', $event)"
+            @canplay="logMediaEvent('video canplay', $event)"
+            @playing="logMediaEvent('video playing', $event)"
+            @pause="logMediaEvent('video pause', $event)"
+            @waiting="logMediaEvent('video waiting', $event)"
+            @stalled="logMediaEvent('video stalled', $event)"
+            @ended="logMediaEvent('video ended', $event)"
+            @timeupdate="logMediaEvent('video timeupdate', $event)"
+            @resize="logMediaEvent('video resize', $event)"
+          />
+          <div v-if="previewDuration > 0" class="video-duration-badge">
+            {{ formatDuration(previewDuration) }}
+          </div>
         </div>
 
-        <div v-else-if="previewType === 'pdf' && previewBlobUrl" class="preview-pdf-wrap">
+        <div class="preview-pdf-wrap" v-show="previewType === 'pdf' && !!previewBlobUrl">
           <iframe :src="previewBlobUrl" class="preview-pdf" />
         </div>
 
-        <div v-else-if="previewType === 'text'" class="preview-text-wrap">
+        <div class="preview-text-wrap" v-show="previewType === 'text'">
           <pre class="preview-text">{{ previewTextContent }}</pre>
         </div>
       </div>
@@ -663,8 +734,21 @@ onUnmounted(() => {
 .audio-name { font-weight: 600; color: #21313f; text-align: center; margin: 0; overflow-wrap: anywhere; }
 .preview-audio { width: 100%; max-width: 420px; }
 
-.preview-video-wrap { flex: 1; display: flex; align-items: center; justify-content: center; background: #0d0d0d; min-height: 300px; }
+.preview-video-wrap { flex: 1; display: flex; align-items: center; justify-content: center; background: #0d0d0d; min-height: 300px; position: relative; }
 .preview-video { width: 100%; max-width: 100%; max-height: 72vh; }
+.video-duration-badge {
+  position: absolute;
+  top: 0.5rem;
+  right: 0.65rem;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  padding: 0.15rem 0.45rem;
+  border-radius: 4px;
+  pointer-events: none;
+  user-select: none;
+}
 .preview-dialog--theater .preview-video-wrap,
 .preview-dialog:fullscreen .preview-video-wrap { overflow: hidden; }
 .preview-dialog--theater .preview-video,

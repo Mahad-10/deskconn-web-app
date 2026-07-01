@@ -7,7 +7,7 @@ import type { Plugin } from 'vite'
 
 function serviceWorkerDevPlugin(): Plugin {
   return {
-    name: 'sw-download-dev',
+    name: 'sw-dev',
     apply: 'serve',
     configureServer(server) {
       server.middlewares.use('/sw-download.js', async (_req, res) => {
